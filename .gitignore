@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+# Runtime artifacts produced by pipeline runs (kept out of the repo)
+runs/
+workspace/
+!scenarios/
+.DS_Store

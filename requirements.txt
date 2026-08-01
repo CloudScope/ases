@@ -1,0 +1,12 @@
+# ASES platform — runtime dependencies
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.6
+
+# Optional: only needed to run the generated URL-shortener artifact's own tests
+# and to exercise the platform end-to-end.
+httpx>=0.27
+
+# Optional: enables LLM-backed agents. The platform runs fully without it
+# (deterministic providers are the default). Uncomment to use Claude.
+# anthropic>=0.40
