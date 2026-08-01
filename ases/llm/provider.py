@@ -103,10 +103,78 @@ def _extract_json(text: str) -> str:
     return text
 
 
+class BedrockProvider:
+    """Amazon Bedrock provider (for AWS deployments).
+
+    Uses the model-agnostic Bedrock **Converse** API, so it works with Amazon
+    Nova (default: Nova Pro) *and* Claude and other Converse-capable models
+    without changing code — just set ``ASES_BEDROCK_MODEL``. Best-effort like
+    :class:`AnthropicProvider`: any failure returns ``None`` so the agent falls
+    back to its deterministic path — a misconfigured model id or a missing IAM
+    permission never breaks a pipeline run.
+    """
+
+    name = "bedrock"
+
+    def __init__(self, model: Optional[str] = None, max_tokens: Optional[int] = None) -> None:
+        import os
+
+        self.model = model or os.getenv("ASES_BEDROCK_MODEL", "amazon.nova-pro-v1:0")
+        self.max_tokens = max_tokens or settings.llm_max_tokens
+        self.region = settings.aws_region
+        self._client = None
+
+    def _ensure_client(self):
+        if self._client is not None:
+            return self._client
+        try:
+            import boto3  # type: ignore
+
+            self._client = boto3.client("bedrock-runtime", region_name=self.region)
+        except Exception:
+            self._client = None
+        return self._client
+
+    def available(self) -> bool:
+        return self._ensure_client() is not None
+
+    def complete(self, system: str, prompt: str, *, json_mode: bool = False) -> Optional[str]:
+        client = self._ensure_client()
+        if client is None:
+            return None
+        try:
+            if json_mode:
+                system = system + "\n\nRespond with a single valid JSON object and nothing else."
+            kwargs = {
+                "modelId": self.model,
+                "messages": [{"role": "user", "content": [{"text": prompt}]}],
+                "inferenceConfig": {"maxTokens": self.max_tokens},
+            }
+            if system:
+                kwargs["system"] = [{"text": system}]
+            resp = client.converse(**kwargs)
+            blocks = resp["output"]["message"]["content"]
+            text = "".join(b.get("text", "") for b in blocks if "text" in b)
+            if json_mode:
+                text = _extract_json(text)
+                json.loads(text)
+            return text or None
+        except Exception:
+            return None
+
+
 def get_provider() -> LLMProvider:
-    """Resolve the active provider from settings."""
+    """Resolve the active provider from settings.
+
+    ``ASES_LLM=on`` enables LLM augmentation. ``ASES_LLM_BACKEND`` selects
+    ``bedrock`` (AWS) or ``anthropic`` (direct API, the default). Either way,
+    an unavailable provider degrades to deterministic — never an error.
+    """
+    import os
+
     if settings.llm_enabled:
-        provider = AnthropicProvider()
+        backend = os.getenv("ASES_LLM_BACKEND", "anthropic").lower()
+        provider = BedrockProvider() if backend == "bedrock" else AnthropicProvider()
         if provider.available():
             return provider
     return DeterministicProvider()

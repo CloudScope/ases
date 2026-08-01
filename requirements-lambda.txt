@@ -1,0 +1,5 @@
+# Dependencies bundled into the Lambda deployment package.
+# boto3 is intentionally omitted — the Lambda Python runtime already provides it.
+fastapi>=0.110,<1.0
+mangum>=0.17
+pydantic>=2.6

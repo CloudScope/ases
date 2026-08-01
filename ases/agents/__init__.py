@@ -1,5 +1,6 @@
 """Specialist SDLC agents."""
 from ases.agents.base import Agent, AgentContext, AgentResult
+from ases.agents.barrier import BarrierAgent
 from ases.agents.requirement_analysis import RequirementAnalysisAgent
 from ases.agents.planning import PlanningAgent
 from ases.agents.architecture import ArchitectureAgent
@@ -14,6 +15,7 @@ __all__ = [
     "Agent",
     "AgentContext",
     "AgentResult",
+    "BarrierAgent",
     "RequirementAnalysisAgent",
     "PlanningAgent",
     "ArchitectureAgent",

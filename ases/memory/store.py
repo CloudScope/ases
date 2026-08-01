@@ -11,6 +11,7 @@ Two surfaces:
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -36,18 +37,21 @@ class MemoryStore:
         self._context: Dict[str, Any] = {}
         self._decisions: List[Decision] = []
         self._path = path
+        self._lock = threading.RLock()
 
     # ---- context blackboard -------------------------------------------------
     def put(self, key: str, value: Any) -> None:
-        self._context[key] = value
-        self._flush()
+        with self._lock:
+            self._context[key] = value
+            self._flush()
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._context.get(key, default)
 
     def update(self, values: Dict[str, Any]) -> None:
-        self._context.update(values)
-        self._flush()
+        with self._lock:
+            self._context.update(values)
+            self._flush()
 
     @property
     def context(self) -> Dict[str, Any]:
@@ -62,16 +66,17 @@ class MemoryStore:
         rationale: str,
         depends_on: Optional[List[str]] = None,
     ) -> Decision:
-        decision = Decision(
-            node_id=node_id,
-            agent=agent,
-            summary=summary,
-            rationale=rationale,
-            depends_on=depends_on or [],
-        )
-        self._decisions.append(decision)
-        self._flush()
-        return decision
+        with self._lock:
+            decision = Decision(
+                node_id=node_id,
+                agent=agent,
+                summary=summary,
+                rationale=rationale,
+                depends_on=depends_on or [],
+            )
+            self._decisions.append(decision)
+            self._flush()
+            return decision
 
     @property
     def decisions(self) -> List[Decision]:
@@ -98,3 +103,16 @@ class MemoryStore:
             "context": self.context,
             "decisions": self.lineage(),
         }
+
+    def load(self, snapshot: Dict[str, Any]) -> None:
+        """Restore context + decision lineage (used when rehydrating a run)."""
+        with self._lock:
+            self._context = dict(snapshot.get("context", {}))
+            self._decisions = [
+                Decision(
+                    node_id=d["node_id"], agent=d["agent"], summary=d["summary"],
+                    rationale=d["rationale"], ts=d.get("ts", time.time()),
+                    depends_on=d.get("depends_on", []),
+                )
+                for d in snapshot.get("decisions", [])
+            ]

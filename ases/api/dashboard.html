@@ -65,7 +65,9 @@
               padding: 14px; margin-bottom: 12px; }
   table.audit { width: 100%; border-collapse: collapse; font-size: 12px; }
   table.audit th, table.audit td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); }
-  table.audit th { color: var(--muted); position: sticky; top: 0; background: var(--bg); }
+  table.audit th { color: var(--muted); position: sticky; top: 0; background: var(--panel); z-index: 1; }
+  .audit-wrap { max-height: 440px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+  table.audit td.detail { max-width: 560px; white-space: normal; overflow-wrap: anywhere; color: var(--muted); }
   .pill { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--panel2); }
   .risk { color: var(--warn); } .oq { color: var(--accent); }
   details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
@@ -112,12 +114,18 @@ async function approve(runId, node, decision) {
   await refresh();
 }
 
+let LAST_SIG = null;
+
 async function refresh() {
   let runs = [];
   try { runs = await api('/api/runs'); } catch (e) {}
   renderRuns(runs);
   if (SELECTED) {
-    try { renderDetail(await api('/api/runs/' + SELECTED)); } catch (e) {}
+    try {
+      const rep = await api('/api/runs/' + SELECTED);
+      const s = sig(rep);
+      if (s !== LAST_SIG) { LAST_SIG = s; renderDetail(rep); }  // only re-render on change
+    } catch (e) {}
   }
 }
 
@@ -131,7 +139,7 @@ function renderRuns(runs) {
     </div>`).join('');
 }
 
-async function select(id) { SELECTED = id; await refresh(); }
+async function select(id) { SELECTED = id; LAST_SIG = null; await refresh(); }
 
 function tile(k, v) { return `<div class="tile"><div class="v">${v}</div><div class="k">${k}</div></div>`; }
 
@@ -159,6 +167,7 @@ function renderDetail(rep) {
     ${tile('nodes ok', (m.succeeded||0) + '/' + (m.total_nodes||0))}
     ${tile('retries', m.retries||0)}
     ${tile('rollbacks', m.rollbacks||0)}
+    ${tile('compensations', m.compensations||0)}
     ${tile('replans', m.replans||0)}
     ${tile('approvals', (m.approvals_granted||0) + ' / ' + (m.approvals_rejected||0))}
     ${tile('gate blocks', (m.gate_blocks||0))}
@@ -172,7 +181,10 @@ function renderDetail(rep) {
   (rep.dag?.nodes || []).forEach(n => {
     const st = rep.node_status[n.id] || 'pending';
     const flags = [];
+    if (n.type === 'barrier') flags.push('<span class="badge">⇥ barrier</span>');
+    if (n.type === 'approval') flags.push('<span class="badge">⏸ approval</span>');
     if (n.high_impact) flags.push('<span class="badge">high-impact</span>');
+    if (n.side_effecting) flags.push('<span class="badge">side-effecting</span>');
     if (n.parallel_group) flags.push(`<span class="badge">‖ ${n.parallel_group}</span>`);
     const deps = n.depends_on.length ? `deps: ${n.depends_on.join(', ')}` : 'root';
     html += `<div class="node st-${st}">
@@ -213,17 +225,31 @@ function renderDetail(rep) {
 
   // Audit trail
   html += `<h2>Audit trail (${(rep.audit_events||[]).length} events)</h2>
-    <details><summary>Show audit-grade event log</summary>
-    <table class="audit"><thead><tr><th>#</th><th>event</th><th>node</th><th>actor</th><th>detail</th></tr></thead><tbody>`;
+    <details id="auditDetails"><summary>Show audit-grade event log</summary>
+    <div class="audit-wrap"><table class="audit"><thead><tr><th>#</th><th>event</th><th>node</th><th>actor</th><th>detail</th></tr></thead><tbody>`;
   (rep.audit_events||[]).forEach(e => {
     const d = Object.entries(e.detail||{}).map(([k,v]) =>
       `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' ');
     html += `<tr><td>${e.seq}</td><td><span class="pill">${e.event_type}</span></td>
-      <td>${e.node_id||''}</td><td>${e.actor}</td><td class="mono">${d.slice(0,140)}</td></tr>`;
+      <td>${e.node_id||''}</td><td>${e.actor}</td><td class="mono detail">${d.slice(0,240)}</td></tr>`;
   });
-  html += `</tbody></table></details>`;
+  html += `</tbody></table></div></details>`;
 
-  document.getElementById('detail').innerHTML = html;
+  // Preserve the audit panel's open state and the detail pane's scroll position
+  // across the periodic refresh (otherwise re-render collapses it and jumps to top).
+  const detailEl = document.getElementById('detail');
+  const wasOpen = detailEl.querySelector('#auditDetails')?.open;
+  const scrollTop = detailEl.scrollTop;
+  detailEl.innerHTML = html;
+  const det = detailEl.querySelector('#auditDetails');
+  if (det && wasOpen) det.open = true;
+  detailEl.scrollTop = scrollTop;
+}
+
+// Cheap signature so we only re-render the detail pane when something changed.
+function sig(rep) {
+  return JSON.stringify([rep.status, (rep.audit_events||[]).length,
+                         rep.node_status, (rep.metrics||{}).replans]);
 }
 
 setInterval(refresh, 2000);

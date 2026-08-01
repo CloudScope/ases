@@ -76,6 +76,30 @@ falls back to the deterministic path, so a run never breaks.
 
 ---
 
+## Deploy to AWS (serverless)
+
+Production deployment runs the whole platform as a single **Lambda** (Mangum +
+FastAPI) behind an **API Gateway HTTP API**, with **DynamoDB** for run
+state/audit/memory and **S3** for reports + generated artifacts — all defined in
+**Terraform** (`infra/terraform/`). See **[DEPLOYMENT.md](DEPLOYMENT.md)**.
+
+```bash
+make build-lambda                      # package app + deps (arm64) into build/
+cd infra/terraform && terraform init && terraform apply
+# → outputs api_endpoint; open it for the dashboard
+```
+
+**CI/CD:** GitHub Actions workflows in `.github/workflows/` deploy to
+**ap-south-1** on push to `main` via **OIDC assuming your existing IAM role**
+(set the `AWS_DEPLOY_ROLE_ARN` secret) — no static keys. `ci.yml` runs tests +
+`terraform validate` on PRs. See [DEPLOYMENT.md](DEPLOYMENT.md) → *CI/CD*.
+
+Production hardening built in: least-privilege IAM, S3/DynamoDB encryption +
+PITR + TTL/lifecycle, API throttling + access logs, X-Ray tracing, optional
+`x-api-key` auth and CORS, and **stateless HITL** (a paused run rehydrates from
+DynamoDB/S3 to resume on a different Lambda invocation). LLM augmentation is
+optional via **Amazon Bedrock** (Claude), off by default.
+
 ## The three scenarios
 
 | Scenario | Requirement | What it demonstrates |
@@ -149,13 +173,26 @@ flow, and defended design decisions.
   development (an empty store being silently discarded by `store or Store()`),
   which is exactly the point of the verification gate.
 
+## Engine capabilities (incl. upgrades adopted from Forge Studio)
+
+- **Explicit dependency DAG** with `COMPUTE` / `APPROVAL` / `BARRIER` node types.
+- **Parallel execution** — an independent ready-wave runs concurrently on a
+  thread pool (`ASES_MAX_WORKERS`), synchronized by an explicit **BARRIER** node.
+- **Saga compensation** — side-effecting nodes are compensated in reverse
+  topological order on a downstream failure, not just per-node rolled back.
+- **Bounded retries, safe-stop, dynamic re-plan**, human-approval checkpoints,
+  policy guardrails, and audit-derived reliability metrics (now incl. compensations).
+- **Durable persistence** behind an interface: local files (dev) or DynamoDB + S3
+  (serverless), with rehydration to resume paused runs across invocations.
+
 ## Limitations & trade-offs
 
-- In-memory storage and per-process rate-limit state (prototype scope);
-  interfaces are swappable for Redis/SQL and shared limiter state.
-- The engine executes a "ready wave" sequentially; independent nodes are safe to
-  parallelize (marked with `parallel_group`) but run in-process for determinism.
-- Deterministic agents produce templated (though genuinely correct and tested)
-  code; the LLM path adds variability at the cost of reproducibility.
-- Active-run approval state lives in the server process; a restart requires
-  re-running (persisted reports remain readable). A durable queue would fix this.
+- The generated URL shortener uses in-memory storage and per-process rate-limit
+  state (prototype scope); its interfaces are swappable for Redis/SQL.
+- `list_runs` uses a DynamoDB Scan; add a GSI on `updated_at` for large volumes
+  (noted in DEPLOYMENT.md).
+- Deterministic agents produce templated (genuinely correct and tested) code; the
+  LLM/Bedrock path adds variability at the cost of reproducibility.
+- Parallel execution is in-process threads (fine for I/O-light agents and the
+  serverless single-Lambda model); CPU-bound LLM fan-out would benefit from
+  async or Lambda-per-agent (Step Functions) — a documented next step.

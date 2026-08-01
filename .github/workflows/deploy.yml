@@ -1,0 +1,106 @@
+name: Deploy (AWS Serverless)
+
+# Deploys the ASES Lambda + API Gateway + DynamoDB + S3 stack via Terraform.
+# Auth uses OIDC to assume your EXISTING IAM role (no long-lived keys):
+#   - secret  AWS_DEPLOY_ROLE_ARN   (required) — the role GitHub Actions assumes
+#   - secret  ASES_API_KEY          (optional) — sets x-api-key auth on the API
+#   - vars    TF_STATE_BUCKET / TF_STATE_KEY / TF_STATE_LOCK_TABLE (optional)
+#             — enable durable Terraform remote state (strongly recommended)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ases/**"
+      - "scenarios/**"
+      - "infra/terraform/**"
+      - "requirements-lambda.txt"
+      - "scripts/build_lambda.sh"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        type: choice
+        default: dev
+        options: [dev, staging, prod]
+
+# OIDC token to assume the existing IAM role.
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  TF_DIR: infra/terraform
+  PYTHON_VERSION: "3.12"
+  # >= 1.11 for S3 native state locking (use_lockfile).
+  TERRAFORM_VERSION: "1.11.4"
+  # Optional API-key auth flows into the Terraform `api_key` variable.
+  TF_VAR_api_key: ${{ secrets.ASES_API_KEY }}
+
+jobs:
+  deploy:
+    name: Build & Deploy
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Run platform tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+          python -m pytest tests -q
+
+      - name: Build Lambda package (arm64)
+        run: bash scripts/build_lambda.sh
+
+      - name: Configure AWS credentials (assume existing role via OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: ases-gha-${{ github.run_id }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform init (S3 backend + native lock)
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init -input=false
+
+      - name: Terraform validate
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform validate
+
+      - name: Terraform plan
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform plan -input=false \
+            -var="aws_region=${{ env.AWS_REGION }}" \
+            -var="environment=${{ github.event.inputs.environment || 'dev' }}" \
+            -out=tfplan
+
+      - name: Terraform apply
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Show API endpoint
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          echo "### ASES deployed :rocket:" >> "$GITHUB_STEP_SUMMARY"
+          echo "API endpoint: $(terraform output -raw api_endpoint)" >> "$GITHUB_STEP_SUMMARY"

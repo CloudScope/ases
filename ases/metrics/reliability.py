@@ -21,6 +21,7 @@ class ReliabilityMetrics:
     skipped: int = 0
     retries: int = 0
     rollbacks: int = 0
+    compensations: int = 0
     replans: int = 0
     approvals_requested: int = 0
     approvals_granted: int = 0
@@ -55,6 +56,7 @@ class ReliabilityMetrics:
             "retry_frequency": round(self.retry_frequency, 4),
             "rollbacks": self.rollbacks,
             "rollback_frequency": round(self.rollback_frequency, 4),
+            "compensations": self.compensations,
             "replans": self.replans,
             "approvals_requested": self.approvals_requested,
             "approvals_granted": self.approvals_granted,
@@ -77,6 +79,7 @@ class ReliabilityMetrics:
             "NODE_SKIPPED": "skipped",
             "NODE_RETRY": "retries",
             "NODE_ROLLED_BACK": "rollbacks",
+            "NODE_COMPENSATED": "compensations",
             "REPLAN": "replans",
             "APPROVAL_REQUESTED": "approvals_requested",
             "APPROVAL_GRANTED": "approvals_granted",
@@ -93,7 +96,9 @@ class ReliabilityMetrics:
         # failed then recovered should count once, as a success.
         terminal: Dict[str, str] = {}
         for ev in events:
-            if ev.event_type in {"NODE_SUCCEEDED", "NODE_FAILED", "NODE_SKIPPED"} and ev.node_id:
+            if ev.event_type in {
+                "NODE_SUCCEEDED", "NODE_FAILED", "NODE_SKIPPED", "NODE_COMPENSATED"
+            } and ev.node_id:
                 terminal[ev.node_id] = ev.event_type
         m.succeeded = sum(1 for v in terminal.values() if v == "NODE_SUCCEEDED")
         m.failed = sum(1 for v in terminal.values() if v == "NODE_FAILED")

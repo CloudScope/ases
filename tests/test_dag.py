@@ -51,7 +51,10 @@ def test_duplicate_node_rejected():
 def test_sdlc_dag_is_valid():
     from ases.workflows.sdlc import build_sdlc_dag
     dag = build_sdlc_dag()
-    assert len(dag) == 10
+    assert len(dag) == 11  # 10 SDLC stages + 1 verify barrier
     order = dag.topological_order()
     assert order[0] == "requirements"
     assert order[-1] == "approve_release"
+    # The barrier synchronizes the parallel verify wave.
+    assert dag.nodes["verify_barrier"].node_type.value == "barrier"
+    assert set(dag.nodes["verify_barrier"].depends_on) == {"testgen", "documentation", "security"}

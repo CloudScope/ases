@@ -22,6 +22,7 @@ from typing import Tuple
 
 from ases.agents import (
     ArchitectureAgent,
+    BarrierAgent,
     CodeGenerationAgent,
     DocumentationAgent,
     HumanApprovalAgent,
@@ -33,7 +34,7 @@ from ases.agents import (
 )
 from ases.agents.base import AgentContext, AgentResult
 from ases.agents.codegen import rollback_codegen
-from ases.orchestrator.dag import DAG, Node
+from ases.orchestrator.dag import DAG, Node, NodeType
 
 
 # ----------------------------------------------------------------- gate helpers
@@ -105,14 +106,17 @@ def build_sdlc_dag(max_retries: int = 2) -> DAG:
             "Approve the architecture and any assumptions before implementation?",
             surfaces=["requirements", "architecture"],
         ),
+        node_type=NodeType.APPROVAL,
         depends_on=["architecture"], critical=True, max_retries=0,
     ))
     dag.add(Node(
         id="codegen", name="Code Generation", phase="implementation",
         agent=CodeGenerationAgent(), depends_on=["approve_design"],
         entry_gate=_entry_codegen, exit_gate=_gate_codegen,
-        rollback=rollback_codegen, high_impact=True, max_retries=max_retries,
-        parallel_group=None,
+        # rollback = undo its own failure; compensate = saga-undo if a LATER
+        # node (e.g. security/release) fails after codegen already committed code.
+        rollback=rollback_codegen, compensate=rollback_codegen, side_effecting=True,
+        high_impact=True, max_retries=max_retries,
     ))
     dag.add(Node(
         id="testgen", name="Test Generation", phase="testing",
@@ -130,9 +134,14 @@ def build_sdlc_dag(max_retries: int = 2) -> DAG:
         exit_gate=_gate_security, max_retries=max_retries, parallel_group="verify",
     ))
     dag.add(Node(
+        id="verify_barrier", name="Verify Synchronization Barrier", phase="verification",
+        agent=BarrierAgent("verify-barrier"), node_type=NodeType.BARRIER,
+        depends_on=["testgen", "documentation", "security"], critical=True,
+    ))
+    dag.add(Node(
         id="release_readiness", name="Release Readiness", phase="release",
         agent=ReleaseReadinessAgent(),
-        depends_on=["testgen", "documentation", "security"],
+        depends_on=["verify_barrier"],
         exit_gate=_gate_release, max_retries=max_retries,
     ))
     dag.add(Node(
@@ -142,6 +151,7 @@ def build_sdlc_dag(max_retries: int = 2) -> DAG:
             "Approve release of the generated service?",
             surfaces=["release_readiness", "security"],
         ),
+        node_type=NodeType.APPROVAL,
         depends_on=["release_readiness"], high_impact=True, critical=True, max_retries=0,
     ))
 

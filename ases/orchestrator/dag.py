@@ -28,11 +28,21 @@ class NodeStatus(str, Enum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     SKIPPED = "skipped"             # an upstream failure made this unreachable
-    ROLLED_BACK = "rolled_back"
+    ROLLED_BACK = "rolled_back"     # per-node undo of its own partial work
+    COMPENSATED = "compensated"     # saga-compensated after a downstream failure
+
+
+class NodeType(str, Enum):
+    COMPUTE = "compute"             # a normal agent step
+    APPROVAL = "approval"           # human-in-the-loop checkpoint
+    BARRIER = "barrier"             # fan-in synchronization point (no work)
 
 
 # Terminal states a node cannot leave without an explicit replan/reset.
-TERMINAL = {NodeStatus.SUCCEEDED, NodeStatus.FAILED, NodeStatus.SKIPPED, NodeStatus.ROLLED_BACK}
+TERMINAL = {
+    NodeStatus.SUCCEEDED, NodeStatus.FAILED, NodeStatus.SKIPPED,
+    NodeStatus.ROLLED_BACK, NodeStatus.COMPENSATED,
+}
 
 
 @dataclass
@@ -43,10 +53,13 @@ class Node:
     depends_on: List[str] = field(default_factory=list)
     entry_gate: Optional[EntryGate] = None
     exit_gate: Optional[ExitGate] = None
-    rollback: Optional[Rollback] = None
+    rollback: Optional[Rollback] = None       # undo this node's OWN partial work on failure
+    compensate: Optional[Rollback] = None     # saga: undo committed work when a LATER node fails
     max_retries: int = 2
     critical: bool = True            # if True, terminal failure halts the run
     high_impact: bool = False        # policy metadata: gated change-control action
+    side_effecting: bool = False     # produces durable side effects (saga candidate)
+    node_type: NodeType = NodeType.COMPUTE
     parallel_group: Optional[str] = None  # informational grouping for the dashboard
     phase: str = ""                  # SDLC phase label (requirements, design, ...)
 
@@ -142,8 +155,10 @@ class DAG:
                     "name": n.name,
                     "phase": n.phase,
                     "agent": n.agent.name,
+                    "type": n.node_type.value,
                     "depends_on": n.depends_on,
                     "high_impact": n.high_impact,
+                    "side_effecting": n.side_effecting,
                     "critical": n.critical,
                     "max_retries": n.max_retries,
                     "parallel_group": n.parallel_group,

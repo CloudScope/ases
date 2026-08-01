@@ -17,8 +17,10 @@ The engine owns all runtime state; agents and the DAG stay stateless/reusable.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -65,6 +67,7 @@ class Orchestrator:
         run_id: Optional[str] = None,
         settings: Optional[Settings] = None,
         provider: Optional[LLMProvider] = None,
+        backend: Optional[Any] = None,
     ) -> None:
         self.dag = dag
         self.dag.validate()
@@ -74,6 +77,13 @@ class Orchestrator:
         self.inputs = inputs or {}
         self.provider = provider or get_provider()
         self.policy = PolicyEngine()
+        # Optional durable persistence (e.g. DynamoDB + S3). None = files only.
+        if backend is None:
+            from ases.persistence import get_backend
+            backend = get_backend(self.settings)
+        self.backend = backend
+        # Serializes run-state mutations across parallel worker threads.
+        self._lock = threading.RLock()
 
         run_dir = self.settings.runs_root / self.run_id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -94,6 +104,49 @@ class Orchestrator:
             node_attempts={nid: 0 for nid in dag.nodes},
             node_replans={nid: 0 for nid in dag.nodes},
         )
+
+    @classmethod
+    def rehydrate(
+        cls,
+        run_id: str,
+        *,
+        settings: Optional[Settings] = None,
+        backend: Optional[Any] = None,
+    ) -> Optional["Orchestrator"]:
+        """Reconstruct a paused run from durable storage so it can be resumed
+        in a *different* process/invocation (the serverless HITL path).
+
+        Restores run state, approvals, memory (context + lineage), the prior
+        audit trail, and the generated workspace, then returns an orchestrator
+        ready for ``submit_approval()`` + ``resume()``.
+        """
+        settings = settings or default_settings
+        if backend is None:
+            from ases.persistence import get_backend
+            backend = get_backend(settings)
+        if backend is None:
+            raise RuntimeError("rehydrate requires a persistence backend (ASES_PERSISTENCE=aws)")
+
+        data = backend.load(run_id)
+        if data is None:
+            return None
+
+        from ases.workflows.sdlc import build_sdlc_dag  # single registered workflow
+
+        dag = build_sdlc_dag(settings.default_max_retries)
+        orch = cls(
+            dag, data["requirement"], data["scenario"],
+            inputs=data.get("inputs", {}), run_id=run_id,
+            settings=settings, backend=backend,
+        )
+        orch.state = RunState(**data["state"])
+        orch.approvals = dict(data.get("approvals", {}))
+        orch.memory.load(data.get("memory", {}))
+        prior = backend.load_report(run_id)
+        if prior and prior.get("audit_events"):
+            orch.audit.seed(prior["audit_events"])
+        backend.download_workspace(run_id, orch.workspace)
+        return orch
 
     # ================================================================= public
     def run(self) -> RunState:
@@ -152,16 +205,35 @@ class Orchestrator:
             runnable = self._runnable_nodes()
             if not runnable:
                 break
-            for node in runnable:
-                # Re-check: a prior node in this wave may have replanned/halted.
+            self._run_wave(runnable)
+            # A pause/halt inside the wave changes status; the while re-checks it.
+        self._finalize()
+
+    def _run_wave(self, nodes: List[Node]) -> None:
+        """Execute a ready-wave. Independent nodes run concurrently; a wave that
+        contains an approval node (which can pause the run) runs sequentially."""
+        has_approval = any(getattr(n.agent, "is_approval", False) for n in nodes)
+        parallel = self.settings.max_workers > 1 and len(nodes) > 1 and not has_approval
+
+        if not parallel:
+            for node in nodes:
                 if self.state.status != "running":
                     break
                 if self.state.node_status[node.id] != NodeStatus.READY.value:
                     continue
-                outcome = self._execute_node(node)
-                if outcome in {"paused", "halted"}:
-                    break
-        self._finalize()
+                self._execute_node(node)
+            return
+
+        workers = min(self.settings.max_workers, len(nodes))
+        self.audit.record("PARALLEL_WAVE", nodes=[n.id for n in nodes], workers=workers)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ases") as pool:
+            futures = {
+                pool.submit(self._execute_node, n): n.id
+                for n in nodes
+                if self.state.node_status[n.id] == NodeStatus.READY.value
+            }
+            for fut in as_completed(futures):
+                fut.result()  # surface unexpected errors (agent errors are caught inside)
 
     def _propagate_skips(self) -> None:
         """Any PENDING node with a failed/skipped/rolled-back dependency is
@@ -313,6 +385,7 @@ class Orchestrator:
 
     # ---------------------------------------------------------------- outcomes
     def _succeed_node(self, node: Node, ctx: AgentContext, result: AgentResult) -> str:
+      with self._lock:
         self._set_status(node.id, NodeStatus.SUCCEEDED)
         self.state.node_outputs[node.id] = result.outputs
         self.state.node_results[node.id] = result.to_dict()
@@ -343,6 +416,7 @@ class Orchestrator:
     def _fail_node(
         self, node: Node, ctx: AgentContext, reason: str, *, retryable: bool = True
     ) -> str:
+      with self._lock:
         # Per-node rollback (undo partial work) before marking terminal.
         if node.rollback is not None:
             try:
@@ -363,22 +437,47 @@ class Orchestrator:
         return "failed"
 
     def _safe_stop(self, reason: str) -> None:
-        """Halt the run cleanly: stop scheduling and skip the remainder.
+        """Halt the run cleanly, running a compensation saga first.
 
-        Prior successful stages are preserved as valid checkpoints (documented
-        trade-off) rather than cascade-rolled-back, so a human can inspect the
-        partial outcome. Per-node rollback already ran on the failed node.
+        Order: (1) compensate committed *side-effecting* work in reverse
+        dependency order (Forge-style saga) so no durable side effect is left
+        behind; (2) skip the un-run remainder; (3) halt. Non-side-effecting
+        successes are preserved as inspectable checkpoints.
         """
-        for nid in self.dag.topological_order():
-            st = self.state.node_status[nid]
-            if st in {NodeStatus.PENDING.value, NodeStatus.READY.value}:
-                self._set_status(nid, NodeStatus.SKIPPED)
-                self.audit.record("NODE_SKIPPED", node_id=nid, reason="safe-stop")
-        self.state.status = "halted"
-        self.audit.record("RUN_HALTED", reason=reason)
-        self._save()
+        with self._lock:
+            if self.state.status == "halted":
+                return  # idempotent under concurrent failures
+            self._run_compensation_saga(reason)
+            for nid in self.dag.topological_order():
+                st = self.state.node_status[nid]
+                if st in {NodeStatus.PENDING.value, NodeStatus.READY.value}:
+                    self._set_status(nid, NodeStatus.SKIPPED)
+                    self.audit.record("NODE_SKIPPED", node_id=nid, reason="safe-stop")
+            self.state.status = "halted"
+            self.audit.record("RUN_HALTED", reason=reason)
+            self._save()
+
+    def _run_compensation_saga(self, reason: str) -> None:
+        """Compensate succeeded, side-effecting nodes in reverse topo order."""
+        for nid in reversed(self.dag.topological_order()):
+            node = self.dag.nodes[nid]
+            if (
+                self.state.node_status[nid] == NodeStatus.SUCCEEDED.value
+                and node.side_effecting
+                and node.compensate is not None
+            ):
+                ctx = self._build_context(node)
+                try:
+                    node.compensate(ctx)
+                    self._set_status(nid, NodeStatus.COMPENSATED)
+                    self.audit.record(
+                        "NODE_COMPENSATED", node_id=nid, reason=f"saga: {reason}"
+                    )
+                except Exception as exc:  # compensation failures are audited, not fatal
+                    self.audit.record("COMPENSATION_ERROR", node_id=nid, detail=str(exc))
 
     def _apply_replan(self, source: Node, targets: List[str]) -> None:
+      with self._lock:
         if self.state.total_replans >= self.settings.max_replans:
             self.audit.record(
                 "REPLAN_SUPPRESSED",
@@ -431,8 +530,9 @@ class Orchestrator:
         )
 
     def _set_status(self, node_id: str, status: NodeStatus) -> None:
-        self.state.node_status[node_id] = status.value
-        self.state.updated_at = time.time()
+        with self._lock:
+            self.state.node_status[node_id] = status.value
+            self.state.updated_at = time.time()
 
     def _finalize(self) -> None:
         if self.state.status == "running":
@@ -451,15 +551,27 @@ class Orchestrator:
             )
         self._save()
         # Persist the final report next to the run for offline inspection.
+        report = self.report()
         (self.run_dir / "report.json").write_text(
-            json.dumps(self.report(), indent=2, default=str), encoding="utf-8"
+            json.dumps(report, indent=2, default=str), encoding="utf-8"
         )
+        if self.backend is not None:
+            try:
+                self.backend.finalize(self, report)
+            except Exception as exc:  # durable persistence is best-effort
+                self.audit.record("PERSISTENCE_ERROR", detail=str(exc))
 
     def _save(self) -> None:
-        self.state.updated_at = time.time()
-        (self.run_dir / "state.json").write_text(
-            json.dumps(self.state.to_dict(), indent=2, default=str), encoding="utf-8"
-        )
+        with self._lock:
+            self.state.updated_at = time.time()
+            (self.run_dir / "state.json").write_text(
+                json.dumps(self.state.to_dict(), indent=2, default=str), encoding="utf-8"
+            )
+            if self.backend is not None:
+                try:
+                    self.backend.save_state(self.state)
+                except Exception as exc:  # persistence must never crash a run
+                    self.audit.record("PERSISTENCE_ERROR", detail=str(exc))
 
 
 def build_report(orch: Orchestrator) -> Dict[str, Any]:

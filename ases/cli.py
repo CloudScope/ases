@@ -93,7 +93,8 @@ def _print_report(orch: Orchestrator) -> None:
     print(f"  success rate     : {m['success_rate']*100:.0f}%  "
           f"({m['succeeded']}/{m['succeeded']+m['failed']} nodes)")
     print(f"  retries          : {m['retries']}  (freq {m['retry_frequency']:.2f})")
-    print(f"  rollbacks        : {m['rollbacks']}  replans: {m['replans']}")
+    print(f"  rollbacks        : {m['rollbacks']}  compensations: {m['compensations']}  "
+          f"replans: {m['replans']}")
     print(f"  approvals        : {m['approvals_granted']} granted / "
           f"{m['approvals_rejected']} rejected")
     print(f"  gate/policy blocks: {m['gate_blocks']} / {m['policy_blocks']}")

@@ -45,6 +45,37 @@ def test_rollback_runs_on_failure(tmp_settings):
     assert tracker.calls == ["broken"]  # per-node rollback fired
 
 
+def test_saga_compensation_on_downstream_failure(tmp_settings):
+    # A side-effecting node commits work, then a LATER critical node fails.
+    # The saga must compensate the committed node (reverse-topo) on safe-stop.
+    tracker = RollbackTracker()
+    dag = DAG()
+    dag.add(Node(id="build", name="build", agent=OkAgent("build"),
+                 side_effecting=True, compensate=tracker.handler("build")))
+    dag.add(Node(id="verify", name="verify", agent=FailAgent("verify"),
+                 depends_on=["build"], max_retries=0, critical=True))
+    orch = _orch(dag, tmp_settings)
+    state = orch.run()
+    assert state.status == "halted"
+    assert state.node_status["build"] == "compensated"   # committed work undone
+    assert state.node_status["verify"] == "failed"
+    assert tracker.calls == ["build"]                    # compensate handler ran
+    assert orch.metrics().compensations == 1
+
+
+def test_parallel_wave_runs_independent_nodes(tmp_settings):
+    # Three independent nodes off one root should execute as one parallel wave.
+    dag = DAG()
+    dag.add(Node(id="root", name="root", agent=OkAgent("root")))
+    for n in ("a", "b", "c"):
+        dag.add(Node(id=n, name=n, agent=OkAgent(n), depends_on=["root"]))
+    orch = _orch(dag, tmp_settings)
+    state = orch.run()
+    assert state.status == "completed"
+    assert all(state.node_status[n] == "succeeded" for n in ("a", "b", "c"))
+    assert any(e.event_type == "PARALLEL_WAVE" for e in orch.audit.events)
+
+
 def test_dynamic_replan_reruns_downstream(tmp_settings):
     dag = DAG()
     dag.add(Node(id="target", name="target", agent=OkAgent("target"), depends_on=[]))
