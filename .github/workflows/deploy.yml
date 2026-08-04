@@ -6,6 +6,9 @@ name: Deploy (AWS Serverless)
 #   - secret  ASES_API_KEY          (optional) — sets x-api-key auth on the API
 #   - vars    TF_STATE_BUCKET / TF_STATE_KEY / TF_STATE_LOCK_TABLE (optional)
 #             — enable durable Terraform remote state (strongly recommended)
+#
+# Manual runs (Actions > Run workflow) can tear the stack down instead:
+#   action = destroy  and  confirm = DESTROY  (both required).
 
 on:
   push:
@@ -24,6 +27,15 @@ on:
         type: choice
         default: dev
         options: [dev, staging, prod]
+      action:
+        description: "Terraform action to run"
+        type: choice
+        default: apply
+        options: [apply, destroy]
+      confirm:
+        description: "Type DESTROY to confirm teardown (required for destroy)"
+        type: string
+        default: ""
 
 # OIDC token to assume the existing IAM role.
 permissions:
@@ -42,13 +54,25 @@ env:
   TERRAFORM_VERSION: "1.11.4"
   # Optional API-key auth flows into the Terraform `api_key` variable.
   TF_VAR_api_key: ${{ secrets.ASES_API_KEY }}
+  # apply on push; workflow_dispatch can request destroy instead.
+  TF_ACTION: ${{ github.event.inputs.action || 'apply' }}
+  TF_ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}
 
 jobs:
   deploy:
-    name: Build & Deploy
+    name: Terraform ${{ github.event.inputs.action || 'apply' }}
     runs-on: ubuntu-latest
     environment: ${{ github.event.inputs.environment || 'dev' }}
     steps:
+      - name: Guard destroy (requires typed confirmation)
+        if: env.TF_ACTION == 'destroy'
+        run: |
+          if [ "${{ github.event.inputs.confirm }}" != "DESTROY" ]; then
+            echo "::error::Destroy requested but confirm input was not 'DESTROY'. Aborting."
+            exit 1
+          fi
+          echo "Destroying the '${TF_ENVIRONMENT}' stack." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout
         uses: actions/checkout@v7
 
@@ -59,11 +83,14 @@ jobs:
           cache: pip
 
       - name: Run platform tests
+        if: env.TF_ACTION == 'apply'
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pytest
           python -m pytest tests -q
 
+      # Needed for destroy too: the archive_file data source reads the build
+      # directory during plan, so Terraform fails if it is missing.
       - name: Build Lambda package (arm64)
         run: bash scripts/build_lambda.sh
 
@@ -86,12 +113,15 @@ jobs:
         working-directory: ${{ env.TF_DIR }}
         run: terraform validate
 
+      # `-destroy` produces a teardown plan; the apply step then executes
+      # exactly what was reviewed, for both actions.
       - name: Terraform plan
         working-directory: ${{ env.TF_DIR }}
         run: |
           terraform plan -input=false \
+            ${{ env.TF_ACTION == 'destroy' && '-destroy' || '' }} \
             -var="aws_region=${{ env.AWS_REGION }}" \
-            -var="environment=${{ github.event.inputs.environment || 'dev' }}" \
+            -var="environment=${{ env.TF_ENVIRONMENT }}" \
             -out=tfplan
 
       - name: Terraform apply
@@ -99,7 +129,14 @@ jobs:
         run: terraform apply -input=false -auto-approve tfplan
 
       - name: Show API endpoint
+        if: env.TF_ACTION == 'apply'
         working-directory: ${{ env.TF_DIR }}
         run: |
           echo "### ASES deployed :rocket:" >> "$GITHUB_STEP_SUMMARY"
           echo "API endpoint: $(terraform output -raw api_endpoint)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Destroy summary
+        if: env.TF_ACTION == 'destroy'
+        run: |
+          echo "### ASES stack destroyed :wastebasket:" >> "$GITHUB_STEP_SUMMARY"
+          echo "Environment: \`${TF_ENVIRONMENT}\`" >> "$GITHUB_STEP_SUMMARY"
